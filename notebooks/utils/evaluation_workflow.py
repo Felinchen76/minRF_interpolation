@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import random
+import subprocess
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Tuple
 
@@ -9,6 +11,7 @@ import torch
 
 from api.checkpoint_management import CheckpointManager
 from api.evaluation_api import (
+    compute_feature_center,
     evaluate_feature_trajectory_metrics,
     evaluate_trajectory_metrics,
     extract_evaluator_features,
@@ -154,8 +157,17 @@ def evaluate_class_pair_cohort(
     ]).to(device)
     source_bank = reference_banks[source_label].to(device)
     target_bank = reference_banks[target_label].to(device)
-    source_reference_features = extract_evaluator_features(eval_model, source_bank)
-    target_reference_features = extract_evaluator_features(eval_model, target_bank)
+    # Center on the training-split reference mean: the raw embedding is
+    # non-negative, so uncentered cosine distances are ~0 for any image pair.
+    feature_center = compute_feature_center(
+        eval_model, torch.cat((source_bank, target_bank), dim=0)
+    )
+    source_reference_features = extract_evaluator_features(
+        eval_model, source_bank, center=feature_center
+    )
+    target_reference_features = extract_evaluator_features(
+        eval_model, target_bank, center=feature_center
+    )
     source_mean = source_bank.mean(dim=0, keepdim=True)
     target_mean = target_bank.mean(dim=0, keepdim=True)
 
@@ -185,6 +197,7 @@ def evaluate_class_pair_cohort(
             eval_model,
             target_reference_features=target_reference_features,
             source_reference_features=source_reference_features,
+            feature_center=feature_center,
         )
         method_results[method] = {
             "metrics": metrics.to_dict(),
@@ -207,6 +220,27 @@ def evaluate_class_pair_cohort(
             "seed": seed,
             "methods": list(METHOD_ORDER),
         },
+    }
+
+
+def provenance(repo_root: str | Path) -> Dict[str, object]:
+    """Record which code and software produced a result file."""
+    def git(*arguments: str) -> str | None:
+        try:
+            completed = subprocess.run(
+                ["git", "-C", str(repo_root), *arguments],
+                capture_output=True, text=True, check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            return None
+        return completed.stdout.strip()
+
+    return {
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "git_commit": git("rev-parse", "HEAD"),
+        "git_dirty": bool(git("status", "--porcelain")),
+        "torch": torch.__version__,
+        "cuda": torch.version.cuda,
     }
 
 

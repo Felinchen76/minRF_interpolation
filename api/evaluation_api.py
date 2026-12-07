@@ -346,14 +346,16 @@ def nn_matched_linear_trajectory(
     """
     NN-matched Linear interpolation (oracle-style baseline).
     
-    Instead of using an arbitrary target image, selects nearest neighbor
-    from target class (in pixel space) and interpolates to that.
+    Instead of using an arbitrary target image, selects the nearest neighbor
+    from the target class (in pixel space) and interpolates to that.
     
     For t ∈ [0, 1]: x_t = (1 - t) * x_0 + t * x_1_NN
     
-    Oracle-style but with more realistic target selection.
-    Serves as a stronger reference for assessing whether simple geometry
-    produces semantic transitions when source/target are well-matched.
+    Oracle-style. Caveat: the pixel-space neighbor of a source image is the
+    target-class image that looks most like the source (here: the most
+    sneaker-like ankle boot). That image is often classified as the source
+    class by the evaluator, so this reference stays close to the source and
+    is a weak, near-identity baseline for semantic progression.
     
     Args:
         x_source: [batch, channels, height, width]
@@ -374,10 +376,10 @@ def nn_matched_linear_trajectory(
     if metric == "l2":
         distances = torch.cdist(x_source_flat.to(device), target_flat.to(device), p=2)
     elif metric == "cosine":
-        distances = torch.cdist(x_source_flat.to(device), target_flat.to(device), p=2)
-        # Normalize for cosine
-        distances = 1.0 - F.cosine_similarity(x_source_flat.to(device).unsqueeze(1),
-                                               target_flat.to(device).unsqueeze(0), dim=2)
+        distances = 1.0 - (
+            F.normalize(x_source_flat.to(device), dim=1)
+            @ F.normalize(target_flat.to(device), dim=1).T
+        )
     else:
         raise ValueError(f"Unknown metric: {metric}")
     
@@ -425,13 +427,12 @@ def classifier_probs(eval_model: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return F.softmax(logits, dim=1)
 
 
-@torch.no_grad()
-def extract_evaluator_features(
+def _raw_evaluator_features(
     eval_model: nn.Module,
     images: torch.Tensor,
-    batch_size: int = 512,
+    batch_size: int,
 ) -> torch.Tensor:
-    """Extract L2-normalized evaluator embeddings in bounded batches."""
+    """Extract unnormalized evaluator embeddings in bounded batches."""
     if images.ndim < 2 or images.size(0) == 0:
         raise ValueError("images must contain a non-empty batch")
     if batch_size < 1:
@@ -448,8 +449,42 @@ def extract_evaluator_features(
             batch_size, images.size(0) - start
         ):
             raise ValueError("extract_features must return a [batch, features] tensor")
-        features.append(F.normalize(batch_features, p=2, dim=1))
+        features.append(batch_features)
     return torch.cat(features, dim=0)
+
+
+@torch.no_grad()
+def compute_feature_center(
+    eval_model: nn.Module,
+    images: torch.Tensor,
+    batch_size: int = 512,
+) -> torch.Tensor:
+    """Mean unnormalized evaluator embedding of a (training-split) reference set.
+
+    The evaluator embedding is non-negative (ReLU + average pooling), so all
+    embeddings share a large common component and raw cosine distances between
+    any two images are close to zero. Subtracting this mean before normalizing
+    removes the common component and makes the distances discriminative.
+    """
+    return _raw_evaluator_features(eval_model, images, batch_size).mean(dim=0)
+
+
+@torch.no_grad()
+def extract_evaluator_features(
+    eval_model: nn.Module,
+    images: torch.Tensor,
+    batch_size: int = 512,
+    center: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Extract L2-normalized evaluator embeddings in bounded batches.
+
+    If `center` is given (see `compute_feature_center`), it is subtracted from
+    the raw embeddings before normalization.
+    """
+    features = _raw_evaluator_features(eval_model, images, batch_size)
+    if center is not None:
+        features = features - center.to(features.device)
+    return F.normalize(features, p=2, dim=1)
 
 
 @torch.no_grad()
@@ -459,11 +494,13 @@ def evaluate_feature_trajectory_metrics(
     target_reference_features: torch.Tensor,
     source_reference_features: torch.Tensor,
     batch_size: int = 512,
+    feature_center: Optional[torch.Tensor] = None,
 ) -> Dict[str, object]:
     """Measure target alignment, pair-manifold support, preservation, and smoothness.
 
     All distances are cosine distances between L2-normalized frozen-evaluator
-    embeddings. Reference features must come only from the training split.
+    embeddings. Reference features must come only from the training split and
+    must have been extracted with the same `feature_center` that is passed here.
     """
     if len(trajectory) < 2:
         raise ValueError("trajectory must contain at least two points")
@@ -480,7 +517,9 @@ def evaluate_feature_trajectory_metrics(
     if any(state.size(0) != batch_count for state in trajectory):
         raise ValueError("All trajectory states must have the same batch size")
     images = torch.cat(trajectory, dim=0)
-    features = extract_evaluator_features(eval_model, images, batch_size=batch_size)
+    features = extract_evaluator_features(
+        eval_model, images, batch_size=batch_size, center=feature_center
+    )
     if features.size(1) != target_reference_features.size(1):
         raise ValueError("Reference features must match evaluator feature dimensions")
     feature_curve = features.view(len(trajectory), batch_count, -1)
@@ -498,6 +537,13 @@ def evaluate_feature_trajectory_metrics(
         return 1.0 - torch.cat(nearest_similarities).view(len(trajectory), batch_count)
 
     target_distance = nearest_cosine_distance(target_bank)
+    # The nearest-reference distance saturates near 0 as soon as one training
+    # image is similar (e.g. a sneaker-like boot); the centroid distance keeps
+    # measuring how far the path is from the typical target-class embedding.
+    target_centroid = F.normalize(target_bank.mean(dim=0, keepdim=True), p=2, dim=1)
+    target_centroid_distance = 1.0 - (flat_features @ target_centroid.T).view(
+        len(trajectory), batch_count
+    )
     pair_reference_distance = nearest_cosine_distance(pair_bank)
     source_similarity = (feature_curve * feature_curve[0:1]).sum(dim=2)
     feature_step_distance = 1.0 - (feature_curve[1:] * feature_curve[:-1]).sum(dim=2)
@@ -506,6 +552,7 @@ def evaluate_feature_trajectory_metrics(
     for index in range(batch_count):
         sample_metrics.append({
             "target_reference_distance": target_distance[:, index].cpu().tolist(),
+            "target_centroid_distance": target_centroid_distance[:, index].cpu().tolist(),
             "source_feature_similarity": source_similarity[:, index].cpu().tolist(),
             "pair_reference_distance": pair_reference_distance[:, index].cpu().tolist(),
             "feature_step_distance": feature_step_distance[:, index].cpu().tolist(),
@@ -513,11 +560,31 @@ def evaluate_feature_trajectory_metrics(
 
     return {
         "target_reference_distance": target_distance.mean(dim=1).cpu().tolist(),
+        "target_centroid_distance": target_centroid_distance.mean(dim=1).cpu().tolist(),
         "source_feature_similarity": source_similarity.mean(dim=1).cpu().tolist(),
         "pair_reference_distance": pair_reference_distance.mean(dim=1).cpu().tolist(),
         "feature_step_distance": feature_step_distance.mean(dim=1).cpu().tolist(),
         "sample_metrics": sample_metrics,
     }
+
+
+def _rank_correlation_with_time(curves: torch.Tensor) -> torch.Tensor:
+    """Spearman correlation between step index and value for curves [steps, batch].
+
+    Ties receive their average rank. A constant curve has no trend and yields 0.
+    """
+    steps = curves.size(0)
+    smaller = (curves.unsqueeze(0) < curves.unsqueeze(1)).sum(dim=1)
+    equal = (curves.unsqueeze(0) == curves.unsqueeze(1)).sum(dim=1)
+    ranks = smaller.float() + (equal.float() + 1.0) / 2.0
+    time_ranks = torch.arange(1, steps + 1, dtype=ranks.dtype, device=ranks.device).unsqueeze(1)
+    ranks = ranks - ranks.mean(dim=0, keepdim=True)
+    time_ranks = time_ranks - time_ranks.mean()
+    numerator = (ranks * time_ranks).sum(dim=0)
+    denominator = ranks.pow(2).sum(dim=0).sqrt() * time_ranks.pow(2).sum().sqrt()
+    return torch.where(
+        denominator > 0, numerator / denominator.clamp_min(1e-12), torch.zeros_like(numerator)
+    )
 
 
 @dataclass
@@ -532,7 +599,8 @@ class TrajectoryMetrics:
     # semantic progression: how does target-class confidence evolve?
     target_confidence: List[float]  # P(target_class | x_t) for each t
     
-    # target alignment & consistency: monotonic movement toward target?
+    # tolerance-based flag (every step >= -0.01); it is also True for constant
+    # curves, so interpret it together with target_confidence_trend
     target_confidence_monotonic: bool
     target_confidence_mean_change: float  # average step-wise change
     
@@ -554,6 +622,10 @@ class TrajectoryMetrics:
 
     # Per-sample values support paired comparisons and confidence intervals.
     sample_metrics: List[Dict[str, object]] = field(default_factory=list)
+
+    # Spearman correlation of step index and target confidence in [-1, 1];
+    # +1 = consistently rising, 0 = no trend (e.g. constant), -1 = falling
+    target_confidence_trend: float = 0.0
     
     def to_dict(self) -> Dict:
         """Convert to dictionary for logging/saving"""
@@ -568,6 +640,7 @@ class TrajectoryMetrics:
             "prob_gradient": self.prob_gradient,
             "endpoint_target_confidence": self.endpoint_target_confidence,
             "sample_metrics": self.sample_metrics,
+            "target_confidence_trend": self.target_confidence_trend,
         }
 
 
@@ -584,7 +657,8 @@ def evaluate_trajectory_metrics(
     
     Implements quantitative versions of:
     - Semantic Progression: via entropy and target-class confidence changes
-    - Target Alignment & Consistency: monotonicity of target confidence
+    - Target Alignment & Consistency: tolerance-based monotonicity flag and
+      Spearman trend of target confidence over time
     - Source-class confidence drop between trajectory endpoints
     - Classifier-confidence proxy (not a data-distribution or OOD score)
     - Smoothness: probability gradient between steps
@@ -632,6 +706,9 @@ def evaluate_trajectory_metrics(
     diffs = target_conf_tensor[1:] - target_conf_tensor[:-1]
     target_confidence_monotonic = bool((diffs >= -0.01).all().item())  # allow small jitter
     target_confidence_mean_change = float(diffs.mean().item())
+    target_confidence_trend = float(
+        _rank_correlation_with_time(target_conf_tensor.unsqueeze(1))[0].item()
+    )
     
     # ========== classifier-confidence proxy ==========
     max_class_confidence = probs.max(dim=2).values.mean(dim=1).cpu().numpy().tolist()
@@ -661,6 +738,7 @@ def evaluate_trajectory_metrics(
     per_sample_source = (
         probs[:, :, source_label] if source_label is not None else None
     )
+    per_sample_trend = _rank_correlation_with_time(per_sample_target)
     sample_metrics = []
     for index in range(probs.size(1)):
         target_curve = per_sample_target[:, index]
@@ -669,6 +747,7 @@ def evaluate_trajectory_metrics(
             "target_confidence": target_curve.cpu().tolist(),
             "target_confidence_monotonic": bool((target_diffs >= -0.01).all().item()),
             "target_confidence_mean_change": float(target_diffs.mean().item()),
+            "target_confidence_trend": float(per_sample_trend[index].item()),
             "entropy_curve": per_sample_entropy[:, index].cpu().tolist(),
             "max_class_confidence": per_sample_max_confidence[:, index].cpu().tolist(),
             "source_confidence": (
@@ -703,6 +782,7 @@ def evaluate_trajectory_metrics(
         prob_gradient=prob_gradient,
         endpoint_target_confidence=endpoint_target_confidence,
         sample_metrics=sample_metrics,
+        target_confidence_trend=target_confidence_trend,
     )
 
 
@@ -749,6 +829,63 @@ def trajectory_pixel_smoothness(trajectory: List[torch.Tensor]) -> Dict[str, obj
         "step_sizes": step_sizes.tolist(),
         "per_sample_step_sizes": per_sample_step_sizes,
     }
+
+
+# INTEGRATION ERROR
+
+@torch.no_grad()
+def integration_convergence(
+    flow_model,
+    x_source: torch.Tensor,
+    eval_model: nn.Module,
+    target_label: int,
+    step_counts: Tuple[int, ...] = (10, 25, 50, 100, 200),
+    reference_steps: int = 400,
+    reference_method: str = "heun",
+) -> List[Dict[str, float]]:
+    """Compare Euler trajectories of different step counts with a fine reference.
+
+    The reference is a second-order (Heun) solution with `reference_steps`
+    steps, so every Euler grid (which must divide `reference_steps`) is compared
+    at the same times t. For each step count the mean per-sample L2 error is
+    reported at the endpoint and averaged over all time points, relative to the
+    mean L2 distance the reference travels, together with the change in the
+    evaluator's endpoint target confidence.
+    """
+    if not step_counts:
+        raise ValueError("step_counts must not be empty")
+    for steps in step_counts:
+        _validate_steps(steps)
+        if reference_steps % steps != 0:
+            raise ValueError("reference_steps must be a multiple of every step count")
+
+    reference = flow_model.sample(x_source, steps=reference_steps, method=reference_method)
+    reference_end = reference[-1]
+    travelled = (reference_end - x_source).flatten(start_dim=1).norm(dim=1).mean().item()
+    reference_confidence = classifier_probs(eval_model, reference_end)[:, target_label]
+
+    rows = []
+    for steps in step_counts:
+        trajectory = flow_model.sample(x_source, steps=steps, method="euler")
+        stride = reference_steps // steps
+        path_errors = torch.stack([
+            (state - reference[index * stride]).flatten(start_dim=1).norm(dim=1)
+            for index, state in enumerate(trajectory)
+        ])
+        endpoint_error = path_errors[-1].mean().item()
+        endpoint_confidence = classifier_probs(eval_model, trajectory[-1])[:, target_label]
+        rows.append({
+            "steps": steps,
+            "endpoint_l2_error": endpoint_error,
+            "endpoint_relative_error": endpoint_error / travelled,
+            "path_l2_error": path_errors.mean().item(),
+            "path_relative_error": path_errors.mean().item() / travelled,
+            "endpoint_confidence_abs_difference": (
+                (endpoint_confidence - reference_confidence).abs().mean().item()
+            ),
+            "reference_distance_travelled": travelled,
+        })
+    return rows
 
 
 # ROBUSTNESS EVALUATION
