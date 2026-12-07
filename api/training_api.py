@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Training API for the data-to-data flow experiments.
 
 This layer is intentionally thin and focused. It keeps the training loop,
@@ -11,6 +9,8 @@ keep training configuration explicit
 keep checkpoint handling reproducible
 keep notebook logic focused on analysis and interpretation
 """
+
+from __future__ import annotations
 
 import os
 import random
@@ -104,6 +104,82 @@ def evaluate_epoch_loss(
             count += batch_size
 
     return total / max(1, count)
+
+
+def fixed_validation_pairs(pair_dataset, n_pairs: int = 1024, seed: int = 0):
+    """Draw a reproducible set of validation pairs without touching the dataset RNG.
+
+    The per-epoch validation loss during training uses new random pairs and times
+    every epoch; this set stays identical, so different checkpoints can be
+    compared on exactly the same inputs.
+    """
+    if n_pairs < 1:
+        raise ValueError("n_pairs must be at least 1")
+    rng = random.Random(seed)
+    source_indices = pair_dataset.label_index[pair_dataset.source_class]
+    target_indices = pair_dataset.label_index[pair_dataset.target_class]
+    x_a = torch.stack([
+        pair_dataset.dataset[rng.choice(source_indices)][0] for _ in range(n_pairs)
+    ])
+    x_b = torch.stack([
+        pair_dataset.dataset[rng.choice(target_indices)][0] for _ in range(n_pairs)
+    ])
+    return x_a, x_b
+
+
+def fixed_time_grid(n_times: int = 10) -> torch.Tensor:
+    """Midpoints of n equal bins in [0, 1]; a deterministic stand-in for t ~ U[0, 1]."""
+    if n_times < 1:
+        raise ValueError("n_times must be at least 1")
+    return (torch.arange(n_times, dtype=torch.float32) + 0.5) / n_times
+
+
+@torch.no_grad()
+def fixed_validation_pair_losses(
+    model_rf: DataToDataRF,
+    x_a: torch.Tensor,
+    x_b: torch.Tensor,
+    device: torch.device,
+    times: Optional[torch.Tensor] = None,
+    batch_size: int = 256,
+) -> torch.Tensor:
+    """Flow-matching MSE per pair, averaged over a fixed time grid (no randomness)."""
+    times = fixed_time_grid() if times is None else times
+    model_rf.model.eval()
+    per_pair = torch.zeros(x_a.size(0))
+    for t_value in times.tolist():
+        for start in range(0, x_a.size(0), batch_size):
+            a = x_a[start:start + batch_size].to(device)
+            b = x_b[start:start + batch_size].to(device)
+            t = torch.full((a.size(0),), t_value, device=device)
+            z_t = (1.0 - t_value) * a + t_value * b
+            cond = model_rf._dummy_cond(a.size(0), device)
+            prediction = model_rf.model(z_t, t, cond)
+            error = (prediction - (b - a)).float().square().flatten(start_dim=1).mean(dim=1)
+            per_pair[start:start + a.size(0)] += error.cpu()
+    return per_pair / len(times)
+
+
+def reference_velocity_losses(
+    x_a: torch.Tensor,
+    x_b: torch.Tensor,
+    source_mean: torch.Tensor,
+    target_mean: torch.Tensor,
+) -> Dict[str, torch.Tensor]:
+    """Per-pair MSE of simple velocity predictors that ignore z_t and t.
+
+    - zero: v = 0
+    - mean_shift: v = target class mean - source class mean (best constant
+      prediction up to the class-mean estimate); a model has to beat this one to
+      show it learned more than the global class shift.
+    The target velocity x_b - x_a does not depend on t, so these losses do too.
+    """
+    velocity = x_b - x_a
+    mean_shift = (target_mean - source_mean).to(velocity.device)
+    return {
+        "zero": velocity.float().square().flatten(start_dim=1).mean(dim=1),
+        "mean_shift": (velocity - mean_shift).float().square().flatten(start_dim=1).mean(dim=1),
+    }
 
 
 def seed_everything(seed: int, deterministic: bool = True) -> None:
@@ -465,6 +541,10 @@ __all__ = [
     "TrainingSpec",
     "checkpoint_paths",
     "evaluate_epoch_loss",
+    "fixed_time_grid",
+    "fixed_validation_pair_losses",
+    "fixed_validation_pairs",
+    "reference_velocity_losses",
     "seed_everything",
     "train_data_to_data_flow",
 ]

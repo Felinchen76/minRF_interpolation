@@ -1,5 +1,3 @@
-from __future__ import annotations
-
 """Minimal data-to-data flow API for FashionMNIST experiments.
 
 This module keeps the original minimal rectified-flow idea, but wraps it in a
@@ -11,6 +9,8 @@ keep the model profile configurable
 expose a tiny API for setup, checkpointing, and evaluation
 stay lightweight enough for notebooks and quick experiments
 """
+
+from __future__ import annotations
 
 import random
 from dataclasses import dataclass, field
@@ -161,14 +161,16 @@ class DataToDataRF:
         nn_idx = dist.argmin(dim=1)
         return x_b[nn_idx]
 
-    def forward(self, x_a: torch.Tensor, x_b: torch.Tensor):
+    def forward(self, x_a: torch.Tensor, x_b: torch.Tensor, t: Optional[torch.Tensor] = None):
         # flow learns a velocity field from source to target
+        # t is sampled uniformly unless fixed times are passed (diagnostics)
         if self.pairing_mode == "nn_batch":
             x_b = self._match_targets_by_nn(x_a, x_b)
 
         b = x_a.size(0)
         cond = self._dummy_cond(b, x_a.device)
-        t = torch.rand((b,), device=x_a.device)
+        if t is None:
+            t = torch.rand((b,), device=x_a.device)
         texp = t.view([b, *([1] * len(x_a.shape[1:]))])
 
         z_t = (1 - texp) * x_a + texp * x_b
@@ -177,8 +179,14 @@ class DataToDataRF:
         return F.mse_loss(pred_velocity, target_velocity)
 
     @torch.no_grad()
-    def sample(self, x_start: torch.Tensor, steps: int = 50):
+    def sample(self, x_start: torch.Tensor, steps: int = 50, method: str = "euler"):
         # sampling stays intentionally simple and notebook friendly
+        # "euler" is the evaluated sampler; "heun" (second order) serves as a
+        # more accurate reference for integration-error checks
+        if method not in {"euler", "heun"}:
+            raise ValueError(f"Unsupported sampling method: {method}")
+        if steps < 1:
+            raise ValueError("steps must be at least 1")
         b = x_start.size(0)
         cond = self._dummy_cond(b, x_start.device)
         dt = 1.0 / steps
@@ -191,6 +199,10 @@ class DataToDataRF:
         for i in range(steps):
             t = torch.tensor([(i / steps)] * b, device=x_start.device)
             velocity = self.model(z, t, cond)
+            if method == "heun":
+                t_next = torch.tensor([((i + 1) / steps)] * b, device=x_start.device)
+                next_velocity = self.model(z + dt_tensor * velocity, t_next, cond)
+                velocity = 0.5 * (velocity + next_velocity)
             z = z + dt_tensor * velocity
             trajectory.append(z.clone())
         return trajectory
