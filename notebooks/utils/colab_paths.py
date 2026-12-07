@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 from pathlib import Path
 
 
@@ -54,3 +55,33 @@ def find_checkpoint_directory(
             return candidate
 
     return candidates[0].resolve()
+
+
+def link_persistent_directory(persistent_dir: str | Path, link_path: str | Path) -> Path:
+    """Make `link_path` a symlink to `persistent_dir` (e.g. a mounted Google Drive folder).
+
+    Existing content at `link_path` is moved into `persistent_dir` first and
+    never overwrites files that are already there. Calling it again with the
+    same arguments changes nothing.
+    """
+    persistent_dir = Path(persistent_dir)
+    link_path = Path(link_path)
+    persistent_dir.mkdir(parents=True, exist_ok=True)
+
+    if link_path.is_symlink():
+        if link_path.resolve() == persistent_dir.resolve():
+            return link_path
+        raise FileExistsError(f"{link_path} already links to {link_path.resolve()}")
+
+    if link_path.exists():
+        if not link_path.is_dir():
+            raise FileExistsError(f"{link_path} exists and is not a directory")
+        for item in link_path.iterdir():
+            destination = persistent_dir / item.name
+            if not destination.exists():
+                shutil.move(str(item), str(destination))
+        shutil.rmtree(link_path)
+
+    link_path.parent.mkdir(parents=True, exist_ok=True)
+    link_path.symlink_to(persistent_dir, target_is_directory=True)
+    return link_path
