@@ -52,7 +52,7 @@ Thumbs.db
 # ============================================================================
 
 # Large model files (checkpoints)
-*.pt
+#*.pt
 *.pth
 *.ckpt
 
@@ -61,7 +61,7 @@ data/
 datasets/
 
 # Assets & Results (training outputs)
-assets/
+# assets/
 checkpoints/
 checkpoints_old/
 results/
@@ -79,9 +79,8 @@ lightning_logs/
 
 # Archive (old checkpoints, outputs, etc.)
 notebook_archive/*
+
 # ============================================================================
 # ORIGINAL FORK FILES (keep these for reference)
 # ============================================================================
-# README.md - Original fork docs
-# FORK_README.md - Fork extensions
-# (These are NOT ignored - they are tracked)
+# README.md, GUIDE.md, CHANGELOG.md and notebooks/NOTEBOOKS_README.md are tracked

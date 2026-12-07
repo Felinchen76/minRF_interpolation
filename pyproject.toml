@@ -6,12 +6,12 @@ build-backend = "hatchling.build"
 name = "minrf-interpolation"
 version = "0.1.0"
 description = "Minimal Rectified Flow for semantically meaningful image interpolation"
-readme = "FORK_README.md"
+readme = "README.md"
 requires-python = ">=3.10"
-license = {text = "MIT"}
+license = {text = "Apache-2.0"}
 authors = [
-    {name = "Original minRF authors"},
-    {name = "Fork maintainer"}
+    {name = "Simo Ryu (upstream minRF)"},
+    {name = "Felinchen76 (fork)"}
 ]
 
 dependencies = [
@@ -43,10 +43,10 @@ notebook = [
 [project.urls]
 Homepage = "https://github.com/Felinchen76/minRF_interpolation"
 Repository = "https://github.com/Felinchen76/minRF_interpolation"
-Documentation = "https://github.com/Felinchen76/minRF_interpolation/blob/main/FORK_README.md"
+Documentation = "https://github.com/Felinchen76/minRF_interpolation/blob/main/README.md"
 
 [tool.hatch.build.targets.wheel]
-packages = ["api"]
+include = ["api", "dit.py", "notebooks/utils"]
 
 [tool.black]
 line-length = 100
