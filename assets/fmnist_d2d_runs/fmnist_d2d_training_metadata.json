@@ -4,12 +4,12 @@
   "target_class": 9,
   "batch_size": 128,
   "learning_rate": 0.0002,
-  "train_epochs": 100,
+  "train_epochs": 300,
   "early_stopping_patience": 10,
-  "epochs_completed": 54,
-  "best_validation_loss": 0.04348675563931465,
-  "final_training_loss": 0.04393359646201134,
-  "created_at": "2026-10-18T14:17:00",
+  "epochs_completed": 300,
+  "best_validation_loss": 0.028340578253070514,
+  "final_training_loss": 0.02905177968066363,
+  "created_at": "2026-12-14T03:18:25",
   "device_used": "cuda",
   "comment": null
 }
