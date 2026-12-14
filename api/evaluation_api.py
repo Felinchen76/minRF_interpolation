@@ -54,29 +54,34 @@ class FashionMNISTEvalClassifier(nn.Module):
     - class-wise probabilities (for semantic progression)
     - trajectory diversity (entropy along path)
     
-    Architecture: simple CNN, trained independently on full FashionMNIST.
-    This keeps evaluation orthogonal to flow model being evaluated.
+    Architecture: simple CNN, trained independently on the FashionMNIST training
+    split. This keeps evaluation orthogonal to flow model being evaluated.
+    `width` sets the channels of the three conv layers (width, 2*width, 4*width),
+    so the penultimate feature vector has 4*width dimensions.
     """
     
-    def __init__(self, image_size: int = 32, channels: int = 1):
+    def __init__(self, image_size: int = 32, channels: int = 1, width: int = 16):
         super().__init__()
+        if width < 1:
+            raise ValueError("width must be at least 1")
         self.image_size = image_size
         self.channels = channels
+        self.width = width
         
         # small CNN: 3 conv layers + 2 FC layers
         self.features = nn.Sequential(
-            nn.Conv2d(channels, 16, kernel_size=3, padding=1),
+            nn.Conv2d(channels, width, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(2, 2),
-            nn.Conv2d(16, 32, kernel_size=3, padding=1),
+            nn.Conv2d(width, 2 * width, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
             nn.MaxPool2d(2, 2),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.Conv2d(2 * width, 4 * width, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
             nn.AdaptiveAvgPool2d((1, 1)),
         )
         self.classifier = nn.Sequential(
-            nn.Linear(64, 128),
+            nn.Linear(4 * width, 128),
             nn.ReLU(inplace=True),
             nn.Dropout(0.3),
             nn.Linear(128, 10),
@@ -104,8 +109,13 @@ def train_eval_classifier(
     validation_fraction: float = 0.1,
     device: Optional[torch.device] = None,
     save_path: Optional[str | Path] = None,
+    width: int = 16,
 ) -> Tuple[FashionMNISTEvalClassifier, List[Dict[str, float]]]:
-    """Train the semantic evaluator using only the FashionMNIST training split."""
+    """Train the semantic evaluator using only the FashionMNIST training split.
+
+    The epoch with the best held-out training-split accuracy is kept; the test
+    split is never used here.
+    """
     if epochs < 1:
         raise ValueError("epochs must be at least 1")
     if batch_size < 1:
@@ -153,7 +163,7 @@ def train_eval_classifier(
         shuffle=False,
     )
 
-    model = FashionMNISTEvalClassifier(image_size=32, channels=1).to(device)
+    model = FashionMNISTEvalClassifier(image_size=32, channels=1, width=width).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     history: List[Dict[str, float]] = []
     best_accuracy = -1.0
@@ -210,6 +220,7 @@ def train_eval_classifier(
                 "batch_size": batch_size,
                 "seed": seed,
                 "validation_fraction": validation_fraction,
+                "width": width,
                 "best_validation_accuracy": best_accuracy,
                 "image_size": 32,
                 "channels": 1,
@@ -227,7 +238,8 @@ def load_eval_classifier(
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(checkpoint_path, map_location=device)
     state_dict = payload.get("model_state_dict", payload)
-    model = FashionMNISTEvalClassifier(image_size=32, channels=1).to(device)
+    width = payload.get("config", {}).get("width", 16)  # checkpoints before `width` existed used 16
+    model = FashionMNISTEvalClassifier(image_size=32, channels=1, width=width).to(device)
     model.load_state_dict(state_dict)
     model.eval()
     return model
