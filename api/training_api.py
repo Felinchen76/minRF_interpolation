@@ -228,6 +228,11 @@ def _capture_rng_state(loaders: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _restore_rng_state(state: Dict[str, Any], loaders: Dict[str, Any]) -> None:
+    # checkpoints are loaded with map_location=<training device>, which also moves the
+    # saved torch RNG states to the GPU; the generators only accept CPU byte tensors
+    def on_cpu(value):
+        return value.cpu() if isinstance(value, torch.Tensor) else value
+
     random.setstate(state["python"])
     numpy_state = state["numpy"]
     np.random.set_state(
@@ -239,8 +244,8 @@ def _restore_rng_state(state: Dict[str, Any], loaders: Dict[str, Any]) -> None:
             numpy_state["cached_gaussian"],
         )
     )
-    torch.set_rng_state(state["torch"])
-    cuda_states = state["cuda"]
+    torch.set_rng_state(on_cpu(state["torch"]))
+    cuda_states = [on_cpu(cuda_state) for cuda_state in state["cuda"]]
     if cuda_states and torch.cuda.is_available():
         if len(cuda_states) != torch.cuda.device_count():
             raise ValueError(
@@ -255,7 +260,7 @@ def _restore_rng_state(state: Dict[str, Any], loaders: Dict[str, Any]) -> None:
         generator = getattr(loader, "generator", None)
         dataset = getattr(loader, "dataset", None)
         if saved_state["generator"] is not None and generator is not None:
-            generator.set_state(saved_state["generator"])
+            generator.set_state(on_cpu(saved_state["generator"]))
         if saved_state["dataset"] is not None and dataset is not None:
             dataset.set_rng_state(saved_state["dataset"])
 
