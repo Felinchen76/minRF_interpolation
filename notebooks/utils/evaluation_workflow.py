@@ -11,10 +11,12 @@ import torch
 
 from api.checkpoint_management import CheckpointManager
 from api.evaluation_api import (
+    classifier_probs,
     compute_feature_center,
     evaluate_feature_trajectory_metrics,
     evaluate_trajectory_metrics,
     extract_evaluator_features,
+    frechet_distance,
     global_shift_trajectory,
     identity_trajectory,
     linear_interpolation,
@@ -219,6 +221,92 @@ def evaluate_class_pair_cohort(
             "steps": steps,
             "seed": seed,
             "methods": list(METHOD_ORDER),
+        },
+    }
+
+
+@torch.no_grad()
+def evaluate_endpoint_distribution(
+    flow_model,
+    eval_model,
+    test_dataset,
+    test_label_index: Dict[int, List[int]],
+    reference_banks: Dict[int, torch.Tensor],
+    source_label: int,
+    target_label: int,
+    n_samples: int,
+    steps: int,
+    seed: int,
+    device: torch.device,
+    batch_size: int = 128,
+) -> Dict[str, object]:
+    """Compare endpoint *distributions* with real target images (larger cohort)
+
+    Per-pair metrics cannot show whether the endpoints look like the target
+    class as a whole. Here the end images of the flow and of the baselines are
+    compared with the training-split target bank in evaluator features
+    (Frechet distance), together with the evaluator's target probability and
+    the share of pixels outside [-1, 1]. `linear_oracle` ends at real test
+    targets and therefore marks the floor for this n; `identity` marks the
+    distance of the unchanged sources.
+    """
+    if steps < 1:
+        raise ValueError("steps must be at least 1")
+    if source_label not in reference_banks or target_label not in reference_banks:
+        raise ValueError("Reference banks must include both source and target classes")
+
+    pair_indices = sample_class_pairs(
+        test_label_index, source_label, target_label, n_samples, seed
+    )
+    sources = torch.stack([
+        test_dataset[source_index][0] for source_index, _ in pair_indices
+    ]).to(device)
+    real_targets = torch.stack([
+        test_dataset[target_index][0] for _, target_index in pair_indices
+    ]).to(device)
+    source_bank = reference_banks[source_label].to(device)
+    target_bank = reference_banks[target_label].to(device)
+    source_mean = source_bank.mean(dim=0, keepdim=True)
+    target_mean = target_bank.mean(dim=0, keepdim=True)
+    feature_center = compute_feature_center(
+        eval_model, torch.cat((source_bank, target_bank), dim=0)
+    )
+    target_bank_features = extract_evaluator_features(
+        eval_model, target_bank, center=feature_center
+    )
+
+    flow_endpoints = torch.cat([
+        flow_model.sample(sources[start:start + batch_size], steps=steps)[-1]
+        for start in range(0, len(sources), batch_size)
+    ])
+    endpoints = {
+        "rectified_flow": flow_endpoints,
+        "identity": sources,
+        "global_shift": sources + (target_mean - source_mean),
+        "linear_oracle": real_targets,
+    }
+
+    methods = {}
+    for method, images in endpoints.items():
+        probabilities = classifier_probs(eval_model, images)
+        features = extract_evaluator_features(eval_model, images, center=feature_center)
+        methods[method] = {
+            "mean_target_probability": probabilities[:, target_label].mean().item(),
+            "predicted_target_share": (
+                (probabilities.argmax(dim=1) == target_label).float().mean().item()
+            ),
+            "frechet_to_target_bank": frechet_distance(features, target_bank_features),
+            "outside_pixel_range_share": (images.abs() > 1.0).float().mean().item(),
+        }
+    return {
+        "methods": methods,
+        "config": {
+            "source_label": source_label,
+            "target_label": target_label,
+            "n_samples": n_samples,
+            "steps": steps,
+            "seed": seed,
+            "reference": "training-split target bank",
         },
     }
 

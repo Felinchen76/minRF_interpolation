@@ -888,6 +888,128 @@ def integration_convergence(
     return rows
 
 
+# PATH GEOMETRY AND ENDPOINT DISTRIBUTION
+
+def _stack_trajectory(trajectory) -> torch.Tensor:
+    """Return a trajectory (list of tensors or tensor) as [steps+1, batch, ...]"""
+    if isinstance(trajectory, torch.Tensor):
+        return trajectory
+    return torch.stack(list(trajectory), dim=0)
+
+
+@torch.no_grad()
+def trajectory_straightness(trajectory) -> Dict[str, torch.Tensor]:
+    """
+    Straightness of each pixel-space path.
+
+    straightness = ||x_1 - x_0|| / sum_k ||x_(k+1) - x_k||, so 1 is a straight
+    line and smaller values are more curved. A path of length 0 (identity) is
+    reported as 1 and carries no information.
+
+    Returns per-sample tensors `straightness`, `path_length`, `displacement`.
+    """
+    states = _stack_trajectory(trajectory).flatten(start_dim=2)
+    path_length = (states[1:] - states[:-1]).norm(dim=2).sum(dim=0)
+    displacement = (states[-1] - states[0]).norm(dim=1)
+    straightness = torch.where(
+        path_length > 1e-12,
+        displacement / path_length.clamp_min(1e-12),
+        torch.ones_like(path_length),
+    )
+    return {
+        "straightness": straightness,
+        "path_length": path_length,
+        "displacement": displacement,
+    }
+
+
+@torch.no_grad()
+def displacement_decomposition(trajectory, mean_shift: torch.Tensor) -> Dict[str, object]:
+    """
+    How much of the total displacement d_i = x_1 - x_0 is the same for every source?
+
+    The global-shift baseline moves every source by `mean_shift` = mu_target - mu_source.
+    Per sample this reports the cosine between d_i and `mean_shift` and the
+    coefficient c_i = <d_i, m> / <m, m> (1 = as far along m as the baseline).
+    `source_specific_share` = sum_i ||d_i - mean(d)||^2 / sum_i ||d_i||^2 is the
+    share of displacement energy that differs between sources (0 for the
+    global-shift baseline, 0 for a path that does not move).
+    """
+    states = _stack_trajectory(trajectory)
+    displacement = (states[-1] - states[0]).flatten(start_dim=1)
+    shift = mean_shift.flatten().to(displacement)
+    cosine = F.cosine_similarity(displacement, shift.expand_as(displacement), dim=1)
+    coefficient = (displacement @ shift) / shift.dot(shift).clamp_min(1e-12)
+    total_energy = displacement.pow(2).sum()
+    specific_energy = (displacement - displacement.mean(dim=0, keepdim=True)).pow(2).sum()
+    share = (specific_energy / total_energy).item() if total_energy > 1e-12 else 0.0
+    return {
+        "cosine_to_mean_shift": cosine,
+        "mean_shift_coefficient": coefficient,
+        "source_specific_share": share,
+    }
+
+
+def source_similarity_at_target_confidence(
+    target_confidence: torch.Tensor,
+    source_similarity: torch.Tensor,
+    levels,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Source similarity at the first time each path reaches a target confidence.
+
+    A path that ends at a lower target confidence is closer to its source
+    simply because it travelled less. Comparing paths at equal target
+    confidence removes this effect.
+
+    Args:
+        target_confidence: [batch, steps+1] P(target | x_t)
+        source_similarity: [batch, steps+1] similarity to the sample's own start
+        levels: target-confidence thresholds
+
+    Returns:
+        similarity [batch, levels] (NaN where the level is never reached) and
+        reached [batch, levels] (bool)
+    """
+    confidence = torch.as_tensor(target_confidence, dtype=torch.float64)
+    similarity = torch.as_tensor(source_similarity, dtype=torch.float64)
+    if confidence.shape != similarity.shape or confidence.ndim != 2:
+        raise ValueError("target_confidence and source_similarity must both be [batch, steps+1]")
+    threshold = torch.as_tensor(list(levels), dtype=torch.float64)
+    crossed = confidence.unsqueeze(2) >= threshold.view(1, 1, -1)
+    reached = crossed.any(dim=1)
+    first = crossed.to(torch.int64).argmax(dim=1)
+    values = similarity.gather(1, first)
+    values = torch.where(reached, values, torch.full_like(values, float("nan")))
+    return values, reached
+
+
+def frechet_distance(features_a: torch.Tensor, features_b: torch.Tensor) -> float:
+    """
+    Frechet distance between Gaussians fitted to two feature sets [n, d]
+
+    ||mu_a - mu_b||^2 + tr(S_a + S_b - 2 (S_a S_b)^(1/2)), computed with
+    symmetric eigendecompositions. The estimate is biased upwards for small n,
+    so compare values obtained with the same n.
+    """
+    a = features_a.detach().cpu().double().numpy()
+    b = features_b.detach().cpu().double().numpy()
+    if a.ndim != 2 or b.ndim != 2 or a.shape[1] != b.shape[1]:
+        raise ValueError("features must be [n, d] with equal d")
+    if len(a) < 2 or len(b) < 2:
+        raise ValueError("at least two feature vectors per set are required")
+    covariance_a = np.cov(a, rowvar=False)
+    covariance_b = np.cov(b, rowvar=False)
+    eigenvalues, eigenvectors = np.linalg.eigh(covariance_a)
+    root_a = (eigenvectors * np.sqrt(np.clip(eigenvalues, 0.0, None))) @ eigenvectors.T
+    middle = root_a @ covariance_b @ root_a
+    root_trace = np.sqrt(np.clip(np.linalg.eigvalsh((middle + middle.T) / 2), 0.0, None)).sum()
+    mean_gap = a.mean(axis=0) - b.mean(axis=0)
+    return float(
+        mean_gap @ mean_gap + np.trace(covariance_a) + np.trace(covariance_b) - 2.0 * root_trace
+    )
+
+
 # ROBUSTNESS EVALUATION
 
 @torch.no_grad()
