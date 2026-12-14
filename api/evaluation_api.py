@@ -56,17 +56,20 @@ class FashionMNISTEvalClassifier(nn.Module):
     
     Architecture: simple CNN, trained independently on the FashionMNIST training
     split. This keeps evaluation orthogonal to flow model being evaluated.
-    `width` sets the channels of the three conv layers (width, 2*width, 4*width),
-    so the penultimate feature vector has 4*width dimensions.
+    `width` sets the channels of the three conv layers (width, 2*width, 4*width).
+    The last feature map is average-pooled to `pool` x `pool` positions, so the
+    penultimate feature vector has 4*width*pool*pool dimensions. `pool=1` (global
+    average pooling) discards the spatial layout; `pool=2` keeps a coarse one.
     """
     
-    def __init__(self, image_size: int = 32, channels: int = 1, width: int = 16):
+    def __init__(self, image_size: int = 32, channels: int = 1, width: int = 16, pool: int = 1):
         super().__init__()
-        if width < 1:
-            raise ValueError("width must be at least 1")
+        if width < 1 or pool < 1:
+            raise ValueError("width and pool must be at least 1")
         self.image_size = image_size
         self.channels = channels
         self.width = width
+        self.pool = pool
         
         # small CNN: 3 conv layers + 2 FC layers
         self.features = nn.Sequential(
@@ -78,10 +81,10 @@ class FashionMNISTEvalClassifier(nn.Module):
             nn.MaxPool2d(2, 2),
             nn.Conv2d(2 * width, 4 * width, kernel_size=3, padding=1),
             nn.ReLU(inplace=True),
-            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.AdaptiveAvgPool2d((pool, pool)),
         )
         self.classifier = nn.Sequential(
-            nn.Linear(4 * width, 128),
+            nn.Linear(4 * width * pool * pool, 128),
             nn.ReLU(inplace=True),
             nn.Dropout(0.3),
             nn.Linear(128, 10),
@@ -110,6 +113,7 @@ def train_eval_classifier(
     device: Optional[torch.device] = None,
     save_path: Optional[str | Path] = None,
     width: int = 16,
+    pool: int = 1,
 ) -> Tuple[FashionMNISTEvalClassifier, List[Dict[str, float]]]:
     """Train the semantic evaluator using only the FashionMNIST training split.
 
@@ -163,7 +167,7 @@ def train_eval_classifier(
         shuffle=False,
     )
 
-    model = FashionMNISTEvalClassifier(image_size=32, channels=1, width=width).to(device)
+    model = FashionMNISTEvalClassifier(image_size=32, channels=1, width=width, pool=pool).to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     history: List[Dict[str, float]] = []
     best_accuracy = -1.0
@@ -221,6 +225,7 @@ def train_eval_classifier(
                 "seed": seed,
                 "validation_fraction": validation_fraction,
                 "width": width,
+                "pool": pool,
                 "best_validation_accuracy": best_accuracy,
                 "image_size": 32,
                 "channels": 1,
@@ -238,8 +243,10 @@ def load_eval_classifier(
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     payload = torch.load(checkpoint_path, map_location=device)
     state_dict = payload.get("model_state_dict", payload)
-    width = payload.get("config", {}).get("width", 16)  # checkpoints before `width` existed used 16
-    model = FashionMNISTEvalClassifier(image_size=32, channels=1, width=width).to(device)
+    config = payload.get("config", {})  # checkpoints before `width` / `pool` existed used 16 and 1
+    model = FashionMNISTEvalClassifier(
+        image_size=32, channels=1, width=config.get("width", 16), pool=config.get("pool", 1)
+    ).to(device)
     model.load_state_dict(state_dict)
     model.eval()
     return model
